@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import VoiceRecorder from '../components/VoiceRecorder';
-import { Bell, LogOut, ClipboardList, CheckCircle, Trash2 } from 'lucide-react';
+import { Bell, LogOut, ClipboardList, CheckCircle, Trash2, Info, XCircle, AlertCircle, Calendar, Clock } from 'lucide-react';
 
 export default function Dashboard({ user, onLogout }) {
     const [shiftData, setShiftData] = useState(null);
@@ -10,6 +10,9 @@ export default function Dashboard({ user, onLogout }) {
     const [notifications, setNotifications] = useState([]);
     const [processingEnd, setProcessingEnd] = useState(false);
     const [expandedNotifId, setExpandedNotifId] = useState(null);
+    
+    // Toast System State
+    const [toasts, setToasts] = useState([]);
 
     const unreadCount = notifications.filter(n => n.status !== 'read').length;
 
@@ -23,6 +26,39 @@ export default function Dashboard({ user, onLogout }) {
             fetchLogs();
         }
     }, [shiftData]);
+
+    const addToast = (message, type = 'info') => {
+        const id = Date.now();
+        setToasts(prev => [...prev, { id, message, type }]);
+        setTimeout(() => {
+            setToasts(prev => prev.filter(t => t.id !== id));
+        }, 4000);
+    };
+
+    const formatDateTime = (timestamp) => {
+        if (!timestamp) return { date: 'N/A', time: 'N/A' };
+        
+        let dateObj;
+        if (timestamp.seconds) {
+            dateObj = new Date(timestamp.seconds * 1000);
+        } else {
+            dateObj = new Date(timestamp);
+        }
+
+        if (isNaN(dateObj.getTime())) return { date: 'N/A', time: 'N/A' };
+
+        return {
+            date: dateObj.toLocaleDateString(undefined, { 
+                month: 'short', 
+                day: 'numeric', 
+                year: 'numeric' 
+            }),
+            time: dateObj.toLocaleTimeString(undefined, { 
+                hour: '2-digit', 
+                minute: '2-digit' 
+            })
+        };
+    };
 
     const fetchShiftData = async () => {
         try {
@@ -61,13 +97,20 @@ export default function Dashboard({ user, onLogout }) {
     };
 
     const handleDeleteLog = async (logId) => {
+        // Still using window.confirm as it's a critical action, but we can style alerts later if needed.
+        // For the "Stylish alerts" request, the Toast handles the "Success/Info" part beautifully.
         if (!window.confirm("Are you sure you want to delete this log?")) return;
         try {
-            await fetch(`http://localhost:5000/api/logs/${logId}`, { method: 'DELETE' });
-            fetchLogs();
+            const res = await fetch(`http://localhost:5000/api/logs/${logId}`, { method: 'DELETE' });
+            if (res.ok) {
+                addToast("Log deleted permanently", "success");
+                fetchLogs();
+            } else {
+                addToast("Failed to delete log", "error");
+            }
         } catch (e) {
             console.error(e);
-            alert('Failed to delete log.');
+            addToast("Server connection failed", "error");
         }
     };
 
@@ -84,51 +127,67 @@ export default function Dashboard({ user, onLogout }) {
     };
 
     const handleResolveLog = async (notifId, logId) => {
-        console.log("Attempting to resolve log:", logId, "from notification:", notifId);
         if (!logId || logId === "undefined") {
-            console.error("Critical error: logId is missing or invalid!");
-            alert("Error: Log ID not found. This might be an old notification. Try refreshing.");
+            addToast("Legacy log data. Cannot resolve.", "error");
             return;
         }
 
         try {
             const res = await fetch(`http://localhost:5000/api/logs/${logId}/resolve`, { method: 'PUT' });
             if (res.ok) {
-                console.log("Backend resolution success!");
+                addToast("Status updated: Resolved", "success");
                 setNotifications(notifications.map(n => {
                     if (n.id === notifId) {
                         return { 
                             ...n, 
-                            detailed_logs: n.detailed_logs.map(log => 
+                            detailed_logs: (n.detailed_logs || []).map(log => 
                                 (log.log_id === logId || n.log_id === logId) ? { ...log, status: 'resolved' } : log
                             )
                         };
                     }
                     return n;
                 }));
-                // Check if this resolved the only log in the current view
                 setLogs(logs.map(l => l.id === logId ? { ...l, status: 'resolved' } : l));
             } else {
-                const errorData = await res.json();
-                console.error("Backend resolution failed:", errorData);
-                alert("Failed to resolve log on the server.");
+                const errData = await res.json();
+                console.error("Server resolution failed:", errData);
+                addToast(`Failed to resolve: ${errData.detail || "Database error"}`, "error");
             }
         } catch (e) {
             console.error("Failed to connect to backend", e);
-            alert("Connection error while resolving log.");
+            addToast("Network error while resolving", "error");
         }
     };
 
-    const handleDeleteNotification = async (e, notifId) => {
+    const handleDeleteNotification = async (e, n) => {
         e.stopPropagation();
-        if (!window.confirm("Delete this handover notification?")) return;
+        
+        const isLogResolved = n.is_log && n.detailed_logs?.[0]?.status === 'resolved';
+        const canDelete = !n.is_log || isLogResolved;
+
+        if (!canDelete) {
+            addToast("Please resolve all logs before deleting this alert.", "error");
+            return;
+        }
+
+        if (!n.id || n.id === "undefined") {
+            addToast("Invalid notification ID", "error");
+            return;
+        }
+
+        if (!window.confirm("Delete this handover alert?")) return;
+        
         try {
-            const res = await fetch(`http://localhost:5000/api/notifications/${notifId}`, { method: 'DELETE' });
+            const res = await fetch(`http://localhost:5000/api/notifications/${n.id}`, { method: 'DELETE' });
             if (res.ok) {
-                setNotifications(notifications.filter(n => n.id !== notifId));
+                addToast("Alert box removed", "info");
+                setNotifications(notifications.filter(notif => notif.id !== n.id));
+            } else {
+                addToast("Server failed to delete alert", "error");
             }
         } catch (e) {
             console.error("Failed to delete notification", e);
+            addToast("Network error during delete", "error");
         }
     };
 
@@ -139,7 +198,7 @@ export default function Dashboard({ user, onLogout }) {
             const q = query(collection(db, "users"), where("assigned_shift", "==", shiftData.next_shift));
             const qs = await getDocs(q);
             const nextSupervisorId = qs.empty ? 'Unknown' : qs.docs[0].data().supervisor_id;
-            await fetch('http://localhost:5000/api/shift/end', {
+            const res = await fetch('http://localhost:5000/api/shift/end', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -149,11 +208,17 @@ export default function Dashboard({ user, onLogout }) {
                     next_supervisor_id: nextSupervisorId
                 })
             });
-            alert('Shift ended. Summary generated and next shift notified.');
-            fetchLogs();
+            
+            if (res.ok) {
+                addToast(`Summary sent to ${shiftData.next_shift} shift`, "success");
+                fetchLogs();
+                fetchNotifications();
+            } else {
+                addToast("Failed to process shift end", "error");
+            }
         } catch (e) {
             console.error(e);
-            alert('Failed to end shift.');
+            addToast("Handover system error", "error");
         } finally {
             setProcessingEnd(false);
         }
@@ -161,6 +226,18 @@ export default function Dashboard({ user, onLogout }) {
 
     return (
         <div>
+            {/* Toast Container */}
+            <div className="toast-container">
+                {toasts.map(t => (
+                    <div key={t.id} className={`toast ${t.type}`}>
+                        {t.type === 'success' && <CheckCircle size={18} />}
+                        {t.type === 'error' && <XCircle size={18} />}
+                        {t.type === 'info' && <Info size={18} />}
+                        {t.message}
+                    </div>
+                ))}
+            </div>
+
             <div className="header glass-panel" style={{ padding: '1rem 2rem' }}>
                 <div>
                     <h1>Welcome, {user.name}</h1>
@@ -188,7 +265,7 @@ export default function Dashboard({ user, onLogout }) {
                 <div className="main-content">
                     <div className="card glass-panel">
                         <h3><ClipboardList size={20} /> Add New Shift Log</h3>
-                        <VoiceRecorder user={user} shiftData={shiftData} onLogSubmitted={fetchLogs} />
+                        <VoiceRecorder user={user} shiftData={shiftData} onLogSubmitted={() => { fetchLogs(); addToast("Voice log parsed & saved!", "success"); }} />
                     </div>
 
                     <div className="card glass-panel" style={{ marginTop: '2rem' }}>
@@ -196,39 +273,43 @@ export default function Dashboard({ user, onLogout }) {
                         {logs.length === 0 ? (
                             <p style={{ color: 'var(--text-muted)' }}>No logs submitted yet for this shift.</p>
                         ) : (
-                            logs.map(log => (
-                                <div key={log.id} className={`log-item ${log.priority === 'High' ? 'high-priority' : ''} ${log.status === 'resolved' ? 'resolved-bg' : ''}`} style={log.status === 'resolved' ? { borderLeft: '4px solid #22c55e' } : {}}>
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.5rem' }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                            <strong>Issue: {log.issue}</strong>
-                                            {log.status === 'resolved' && <span className="status-tag" style={{ background: '#22c55e22', color: '#22c55e', fontSize: '0.7rem', padding: '2px 6px', borderRadius: '4px' }}>Resolved</span>}
-                                            {log.handed_over_to === user.assigned_shift && (
-                                                <span className="handover-tag">Handover</span>
-                                            )}
+                            logs.map(log => {
+                                const { date, time } = formatDateTime(log.created_at);
+                                return (
+                                    <div key={log.id} className={`log-item ${log.priority === 'High' ? 'high-priority' : ''} ${log.status === 'resolved' ? 'resolved-bg' : ''}`} style={log.status === 'resolved' ? { borderLeft: '4px solid #22c55e' } : {}}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.5rem' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                                <strong>Issue: {log.issue}</strong>
+                                                {log.status === 'resolved' && <span className="status-tag" style={{ background: '#22c55e22', color: '#22c55e', fontSize: '0.7rem', padding: '2px 6px', borderRadius: '4px' }}>Resolved</span>}
+                                                {log.handed_over_to === user.assigned_shift && (
+                                                    <span className="handover-tag">Handover</span>
+                                                )}
+                                            </div>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                                                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><Calendar size={12} /> {date}</span>
+                                                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><Clock size={12} /> {time}</span>
+                                                </div>
+                                                <button 
+                                                    onClick={() => handleDeleteLog(log.id)}
+                                                    style={{ background: 'none', border: 'none', color: 'var(--accent-red)', cursor: 'pointer', padding: 0 }}
+                                                >
+                                                    <Trash2 size={16} />
+                                                </button>
+                                            </div>
                                         </div>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                                            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                                                {log.created_at?.seconds ? new Date(log.created_at.seconds * 1000).toLocaleTimeString() : new Date(log.created_at).toLocaleTimeString()}
-                                            </span>
-                                            <button 
-                                                onClick={() => handleDeleteLog(log.id)}
-                                                style={{ background: 'none', border: 'none', color: 'var(--accent-red)', cursor: 'pointer', padding: 0 }}
-                                            >
-                                                <Trash2 size={16} />
-                                            </button>
-                                        </div>
+                                        <p style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>Action: {log.action}</p>
+                                        <p style={{ fontSize: '0.9rem', color: log.status === 'resolved' ? '#22c55e' : 'var(--accent-blue)' }}>Pending: {log.pending}</p>
                                     </div>
-                                    <p style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>Action: {log.action}</p>
-                                    <p style={{ fontSize: '0.9rem', color: log.status === 'resolved' ? '#22c55e' : 'var(--accent-blue)' }}>Pending: {log.pending}</p>
-                                </div>
-                            ))
+                                );
+                            })
                         )}
                     </div>
                 </div>
 
                 <div className="sidebar">
                     <div className="card glass-panel">
-                        <h3>Handover Alerts</h3>
+                        <h3><AlertCircle size={20} /> Handover Alerts</h3>
                         {notifications.length === 0 ? (
                             <p style={{ color: 'var(--text-muted)' }}>No new handovers.</p>
                         ) : (
@@ -236,31 +317,36 @@ export default function Dashboard({ user, onLogout }) {
                                 const isLogResolved = n.is_log && n.detailed_logs?.[0]?.status === 'resolved';
                                 const canDelete = !n.is_log || isLogResolved;
                                 const isGreen = isLogResolved || n.status === 'read';
+                                const { date, time } = formatDateTime(n.sent_time);
 
                                 return (
                                     <div key={n.id} 
                                          onClick={() => handleNotificationClick(n)}
+                                         className="notification-card"
                                          style={{ 
                                              padding: '1rem', 
                                              background: isGreen ? 'rgba(34, 197, 94, 0.1)' : 'rgba(239, 68, 68, 0.1)', 
                                              borderLeft: `4px solid ${isGreen ? '#22c55e' : '#ef4444'}`,
                                              borderRadius: '8px', 
                                              marginBottom: '1rem',
-                                             cursor: 'pointer',
-                                             transition: 'all 0.3s ease'
+                                             cursor: 'pointer'
                                          }}>
                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                            <p style={{ fontWeight: 500, margin: 0, fontSize: '0.95rem', color: isGreen ? '#fff' : '#ef4444' }}>{n.message}</p>
+                                            <div>
+                                                <p style={{ fontWeight: 500, margin: 0, fontSize: '0.95rem', color: isGreen ? '#fff' : '#ef4444' }}>{n.message}</p>
+                                                <p style={{ fontSize: '0.7rem', color: 'rgba(255,255,255,0.4)', marginTop: '4px' }}>
+                                                    {date} at {time}
+                                                </p>
+                                            </div>
                                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                                                 {n.status === 'read' && <CheckCircle size={16} color="#22c55e" />}
                                                 <button 
-                                                    onClick={(e) => handleDeleteNotification(e, n.id)}
-                                                    disabled={!canDelete}
+                                                    onClick={(e) => handleDeleteNotification(e, n)}
                                                     style={{ 
                                                         background: 'none', 
                                                         border: 'none', 
                                                         color: canDelete ? 'var(--accent-red)' : 'var(--text-muted)', 
-                                                        cursor: canDelete ? 'pointer' : 'not-allowed',
+                                                        cursor: 'pointer',
                                                         opacity: canDelete ? 1 : 0.3
                                                     }}
                                                     title={!canDelete ? "Resolve all logs in this group to delete" : "Delete Notification"}
@@ -271,9 +357,9 @@ export default function Dashboard({ user, onLogout }) {
                                         </div>
                                         
                                         {expandedNotifId === n.id && n.detailed_logs && (
-                                            <div style={{ marginTop: '1rem', borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: '0.75rem' }}>
+                                            <div className="log-detail-box">
                                                 {n.detailed_logs.map((log, idx) => (
-                                                    <div key={idx} style={{ marginBottom: '0.75rem', padding: '0.75rem', background: 'rgba(0,0,0,0.25)', borderRadius: '6px' }}>
+                                                    <div key={idx} style={{ marginBottom: '0.75rem', padding: '0.5rem', background: 'rgba(255,255,255,0.02)', borderRadius: '6px' }}>
                                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                                                             <div>
                                                                 <p style={{ fontSize: '0.85rem', margin: '0 0 0.25rem 0' }}><strong style={{ color: '#fff' }}>Issue:</strong> {log.issue}</p>

@@ -1,5 +1,5 @@
 import express from 'express';
-import { collection, addDoc, getDocs, query, where, Timestamp, doc, deleteDoc, updateDoc } from "firebase/firestore";
+import { collection, addDoc, getDocs, query, where, Timestamp, doc, deleteDoc, updateDoc, getDoc } from "firebase/firestore";
 import { db } from '../firebase.js';
 import OpenAI from "openai";
 
@@ -99,20 +99,29 @@ router.post('/shift/end', async (req, res) => {
 
         const processDoc = (d) => {
             const data = d.data();
-            if (!seenIds.has(d.id) && data.status !== 'resolved') {
-                combinedDocs.push(d);
-                seenIds.add(d.id);
-                console.log(`Log [${d.id}] is unresolved. Including in new handover.`);
-            } else if (data.status === 'resolved') {
-                console.log(`Log [${d.id}] is RESOLVED. Skipping.`);
+            const logId = d.id;
+            const status = data.status || 'pending';
+            
+            if (seenIds.has(logId)) return;
+
+            console.log(`Checking Log [${logId}] - Current Status: ${status}`);
+
+            if (status === 'resolved') {
+                console.log(`>> Log [${logId}] is RESOLVED. Stopping handover journey.`);
+                return;
             }
+
+            // If not resolved, add to the handover pool
+            combinedDocs.push(d);
+            seenIds.add(logId);
+            console.log(`>> Log [${logId}] is ${status}. Added to handover pool for ${next_shift_name}.`);
         };
 
         snapCreated.docs.forEach(processDoc);
         snapHanded.docs.forEach(processDoc);
 
         const logCount = combinedDocs.length;
-        console.log(`TOTAL UNRESOLVED LOGS TO HAND OVER: ${logCount}`);
+        console.log(`FINAL HANDOVER COUNT: ${logCount}`);
         
         // Initialize summary variables
         let pending_issues = 0;
@@ -245,24 +254,41 @@ router.delete('/logs/:id', async (req, res) => {
 router.put('/logs/:id/resolve', async (req, res) => {
     try {
         const { id } = req.params;
-        // 1. Update the log document
-        await updateDoc(doc(db, "shift_logs", id), { status: 'resolved' });
+        console.log(`Backend resolving log: ${id}`);
+        
+        // 1. Update the log document (if it exists)
+        const logRef = doc(db, "shift_logs", id);
+        const logSnap = await getDoc(logRef);
+        
+        if (logSnap.exists()) {
+            await updateDoc(logRef, { status: 'resolved' });
+            console.log(`Log [${id}] status set to resolved in shift_logs.`);
+        } else {
+            console.warn(`Log [${id}] not found in shift_logs. Skipping document update, but will still update notifications.`);
+        }
 
         // 2. Find and update all notifications referencing this log
         const q = query(collection(db, "notifications"), where("log_id", "==", id));
         const snapshot = await getDocs(q);
+        console.log(`Found ${snapshot.size} notifications to update for log ${id}.`);
+
         for (const nDoc of snapshot.docs) {
             const data = nDoc.data();
-            const updatedLogs = data.detailed_logs.map(log => 
-                (log.log_id === id) ? { ...log, status: 'resolved' } : log
-            );
-            await updateDoc(doc(db, "notifications", nDoc.id), { detailed_logs: updatedLogs });
+            if (data.detailed_logs && Array.isArray(data.detailed_logs)) {
+                const updatedLogs = data.detailed_logs.map(log => 
+                    (log.log_id === id) ? { ...log, status: 'resolved' } : log
+                );
+                await updateDoc(doc(db, "notifications", nDoc.id), { detailed_logs: updatedLogs });
+                console.log(`Updated notification [${nDoc.id}] detailed_logs.`);
+            } else {
+                console.warn(`Notification [${nDoc.id}] has no detailed_logs or is not an array.`);
+            }
         }
 
         res.status(200).json({ message: "Log marked as resolved and notifications updated" });
     } catch (error) {
-        console.error("Error resolving log:", error);
-        res.status(500).json({ error: "Failed to resolve log" });
+        console.error("Error in /api/logs/:id/resolve:", error);
+        res.status(500).json({ error: "Failed to resolve log", detail: error.message });
     }
 });
 
