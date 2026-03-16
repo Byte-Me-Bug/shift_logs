@@ -83,42 +83,60 @@ router.post('/shift/end', async (req, res) => {
     try {
         const { shift_id, shift_name, date, next_shift_name, next_supervisor_id } = req.body;
 
-        // Query all logs for this shift on this date
-        const logsQuery = query(collection(db, "shift_logs"), where("shift", "==", shift_id || shift_name));
-        console.log(`Ending shift for: ${shift_id || shift_name}. Searching logs...`);
-        // Since we are mocking the date for prototype, we just query by shift.
-        // In a real app we would use timestamps boundaries.
-        let total_logs = 0;
-        let pending_issues = 0;
-        let summary_text = "Shift completed normally.";
-        let combinedIssues = [];
-        let detailedLogs = [];
+        // Query for logs belonging to this shift
+        // We fetch ALL logs for these filters and filter by 'resolved' in JS to avoid complex indexes
+        const qCreated = query(collection(db, "shift_logs"), where("shift", "==", shift_id || shift_name));
+        const qHanded = query(collection(db, "shift_logs"), where("handed_over_to", "==", shift_id || shift_name));
 
-        // We use a batch update to link logs to the next shift
-        const logsSnapshot = await getDocs(logsQuery);
-        const logCount = logsSnapshot.size;
-        console.log(`Found ${logCount} logs to hand over.`);
+        const [snapCreated, snapHanded] = await Promise.all([getDocs(qCreated), getDocs(qHanded)]);
+        
+        console.log(`Checking logs for shift ID: ${shift_id || shift_name}`);
+        console.log(`Native logs found: ${snapCreated.size}`);
+        console.log(`Handed-over logs found: ${snapHanded.size}`);
+
+        const combinedDocs = [];
+        const seenIds = new Set();
+
+        const processDoc = (d) => {
+            const data = d.data();
+            if (!seenIds.has(d.id) && data.status !== 'resolved') {
+                combinedDocs.push(d);
+                seenIds.add(d.id);
+                console.log(`Log [${d.id}] is unresolved. Including in new handover.`);
+            } else if (data.status === 'resolved') {
+                console.log(`Log [${d.id}] is RESOLVED. Skipping.`);
+            }
+        };
+
+        snapCreated.docs.forEach(processDoc);
+        snapHanded.docs.forEach(processDoc);
+
+        const logCount = combinedDocs.length;
+        console.log(`TOTAL UNRESOLVED LOGS TO HAND OVER: ${logCount}`);
+        
+        // Initialize summary variables
+        let pending_issues = 0;
+        let combinedIssues = [];
+        let summary_text = "Shift completed normally.";
         
         // 1. Create a PRIMARY SHIFT SUMMARY Notification at the top
         await addDoc(collection(db, "notifications"), {
             receiver_supervisor_id: next_supervisor_id,
             receiver_shift: next_shift_name,
-            message: `Shift Handover: ${shift_name} ended with ${logCount} logs.`,
+            message: `Shift Handover: ${shift_name} ended with ${logCount} pending logs.`,
             summary_shift: shift_name,
             status: 'unread',
-            is_summary: true, // Special flag for UI styling if needed
+            is_summary: true,
             sent_time: new Date()
         });
 
         // 2. Create INDIVIDUAL Notifications for each log
-        for (const logDoc of logsSnapshot.docs) {
+        for (const logDoc of combinedDocs) {
             const data = logDoc.data();
             
-            // Build the pending summary list
-            if (data.pending && data.pending !== "None") {
-                pending_issues++;
-                combinedIssues.push(`- ${data.pending}`);
-            }
+            // Build the pending summary list (everything handed over now is pending)
+            pending_issues++;
+            combinedIssues.push(`- ${data.pending && data.pending !== 'None' ? data.pending : data.issue}`);
 
             const detailedLogEntry = {
                 log_id: logDoc.id,
@@ -134,13 +152,13 @@ router.post('/shift/end', async (req, res) => {
                 message: `Log: ${data.issue}`,
                 summary_shift: shift_name,
                 detailed_logs: [detailedLogEntry],
-                log_id: logDoc.id, // Reference the specific log
+                log_id: logDoc.id,
                 status: 'unread',
                 is_log: true,
                 sent_time: new Date()
             });
 
-            // Mark log as handed over
+            // Mark log as handed over to the NEXT shift
             await updateDoc(doc(db, "shift_logs", logDoc.id), {
                 handed_over_to: next_shift_name
             });
