@@ -1,0 +1,18 @@
+{
+  "name": "shift-log-backend",
+  "version": "1.0.0",
+  "description": "Backend API for Voice-to-Text Shift Log System",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^17.3.1",
+    "express": "^4.19.2",
+    "firebase": "^10.12.0",
+    "openai": "^6.29.0"
+  }
+}
