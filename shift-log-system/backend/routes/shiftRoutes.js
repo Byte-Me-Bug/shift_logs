@@ -85,6 +85,7 @@ router.post('/shift/end', async (req, res) => {
 
         // Query all logs for this shift on this date
         const logsQuery = query(collection(db, "shift_logs"), where("shift", "==", shift_id || shift_name));
+        console.log(`Ending shift for: ${shift_id || shift_name}. Searching logs...`);
         // Since we are mocking the date for prototype, we just query by shift.
         // In a real app we would use timestamps boundaries.
         let total_logs = 0;
@@ -95,58 +96,75 @@ router.post('/shift/end', async (req, res) => {
 
         // We use a batch update to link logs to the next shift
         const logsSnapshot = await getDocs(logsQuery);
+        const logCount = logsSnapshot.size;
+        console.log(`Found ${logCount} logs to hand over.`);
         
+        // 1. Create a PRIMARY SHIFT SUMMARY Notification at the top
+        await addDoc(collection(db, "notifications"), {
+            receiver_supervisor_id: next_supervisor_id,
+            receiver_shift: next_shift_name,
+            message: `Shift Handover: ${shift_name} ended with ${logCount} logs.`,
+            summary_shift: shift_name,
+            status: 'unread',
+            is_summary: true, // Special flag for UI styling if needed
+            sent_time: new Date()
+        });
+
+        // 2. Create INDIVIDUAL Notifications for each log
         for (const logDoc of logsSnapshot.docs) {
             const data = logDoc.data();
-            total_logs++;
+            
+            // Build the pending summary list
             if (data.pending && data.pending !== "None") {
                 pending_issues++;
                 combinedIssues.push(`- ${data.pending}`);
             }
-            detailedLogs.push({
+
+            const detailedLogEntry = {
+                log_id: logDoc.id,
                 issue: data.issue || 'None',
                 action: data.action || 'None',
-                pending: data.pending || 'None'
+                pending: data.pending || 'None',
+                status: data.status || 'pending'
+            };
+
+            await addDoc(collection(db, "notifications"), {
+                receiver_supervisor_id: next_supervisor_id,
+                receiver_shift: next_shift_name,
+                message: `Log: ${data.issue}`,
+                summary_shift: shift_name,
+                detailed_logs: [detailedLogEntry],
+                log_id: logDoc.id, // Reference the specific log
+                status: 'unread',
+                is_log: true,
+                sent_time: new Date()
             });
 
-            // Mark the log as handed over to the next shift
+            // Mark log as handed over
             await updateDoc(doc(db, "shift_logs", logDoc.id), {
                 handed_over_to: next_shift_name
             });
         }
 
         if (pending_issues > 0) {
-            summary_text = `There are ${pending_issues} pending tasks for the next shift:\n` + combinedIssues.join('\n');
-        } else if (total_logs > 0) {
-            summary_text = `Shift completed with ${total_logs} logs. No pending tasks.`;
+            summary_text = `Handover Notice: ${pending_issues} pending tasks for next shift:\n` + combinedIssues.join('\n');
+        } else if (logCount > 0) {
+            summary_text = `Shift completed with ${logCount} logs. No pending tasks.`;
         } else {
             summary_text = `No issues reported during this shift.`;
         }
 
-        // Generate Summary Document
+        // Generate Summary Document (General record)
         const summaryData = {
             shift: shift_name,
             date: date || new Date().toISOString().split('T')[0],
-            total_logs,
+            total_logs: logCount,
             pending_issues,
             summary_text,
             next_shift: next_shift_name,
             generated_at: new Date()
         };
-        const summaryRef = await addDoc(collection(db, "shift_summaries"), summaryData);
-
-        // Generate Notification for next shift supervisor
-        const notificationData = {
-            receiver_supervisor_id: next_supervisor_id,
-            receiver_shift: next_shift_name,
-            message: `Handover from ${shift_name} shift completed. Please review the shift summary.`,
-            summary_shift: shift_name,
-            summary_id: summaryRef.id,
-            detailed_logs: detailedLogs,
-            status: 'unread',
-            sent_time: new Date()
-        };
-        await addDoc(collection(db, "notifications"), notificationData);
+        await addDoc(collection(db, "shift_summaries"), summaryData);
 
         res.status(200).json({ summary: summaryData, message: "Shift summary and notification generated." });
     } catch (error) {
@@ -182,7 +200,12 @@ router.get('/logs', async (req, res) => {
         });
 
         // Sort by creation time (most recent first)
-        logs.sort((a, b) => (b.created_at?.seconds || 0) - (a.created_at?.seconds || 0));
+        const getTime = (ca) => {
+            if (!ca) return 0;
+            if (ca.seconds) return ca.seconds * 1000;
+            return new Date(ca).getTime();
+        };
+        logs.sort((a, b) => getTime(b.created_at) - getTime(a.created_at));
         
         res.json(logs);
     } catch (error) {
@@ -201,6 +224,30 @@ router.delete('/logs/:id', async (req, res) => {
     }
 });
 
+router.put('/logs/:id/resolve', async (req, res) => {
+    try {
+        const { id } = req.params;
+        // 1. Update the log document
+        await updateDoc(doc(db, "shift_logs", id), { status: 'resolved' });
+
+        // 2. Find and update all notifications referencing this log
+        const q = query(collection(db, "notifications"), where("log_id", "==", id));
+        const snapshot = await getDocs(q);
+        for (const nDoc of snapshot.docs) {
+            const data = nDoc.data();
+            const updatedLogs = data.detailed_logs.map(log => 
+                (log.log_id === id) ? { ...log, status: 'resolved' } : log
+            );
+            await updateDoc(doc(db, "notifications", nDoc.id), { detailed_logs: updatedLogs });
+        }
+
+        res.status(200).json({ message: "Log marked as resolved and notifications updated" });
+    } catch (error) {
+        console.error("Error resolving log:", error);
+        res.status(500).json({ error: "Failed to resolve log" });
+    }
+});
+
 router.put('/notifications/:id/read', async (req, res) => {
     try {
         const { id } = req.params;
@@ -209,6 +256,17 @@ router.put('/notifications/:id/read', async (req, res) => {
     } catch (error) {
         console.error("Error updating notification:", error);
         res.status(500).json({ error: "Failed to update notification" });
+    }
+});
+
+router.delete('/notifications/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        await deleteDoc(doc(db, "notifications", id));
+        res.status(200).json({ message: "Notification deleted successfully" });
+    } catch (error) {
+        console.error("Error deleting notification:", error);
+        res.status(500).json({ error: "Failed to delete notification" });
     }
 });
 
